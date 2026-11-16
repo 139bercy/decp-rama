@@ -10,6 +10,7 @@ import pickle
 import logging
 import boto3
 import requests
+import hashlib
 import math
 import csv
 from datetime import datetime
@@ -31,6 +32,10 @@ pd.set_option('display.max_columns', None)
 pd.set_option('display.max_rows', None)
 pd.set_option('display.width', None)
 pd.set_option('display.max_colwidth', None)
+class UploadVerificationError(Exception):
+    """Le fichier publié sur data.gouv.fr ne correspond pas au fichier local (taille ou checksum)."""
+
+
 class GlobalProcess:
     """La classe GlobalProcess est une classe qui définit les étapes de traitement une fois toutes
     les étapes pour toutes les sources effectuées : création des variables de la classe (__init__),
@@ -469,7 +474,7 @@ class GlobalProcess:
                     self._make_copy_for_data_gouv(suffix_month)
                 resource_id_month = self._get_ressource_id(headers,api,dataset_id,suffix_month)
                 add_description = resource_id_month is None
-                resource_id_month = self._upload_file(headers,api,dataset_id,resource_id_month,suffix_month)
+                resource_id_month = self._upload_file_robust(headers,api,dataset_id,resource_id_month,suffix_month)
                 if add_description:
                     self._update_description_resource(headers,api,dataset_id,resource_id_month,suffix_month)
                 suffix_year = suffix_month[0:4]
@@ -483,7 +488,7 @@ class GlobalProcess:
                     self._make_copy_for_data_gouv(suffix_year)
                 resource_id_year = self._get_ressource_id(headers,api,dataset_id,suffix_year)
                 add_description = resource_id_year is None
-                resource_id_year = self._upload_file(headers,api,dataset_id,resource_id_year,suffix_year)
+                resource_id_year = self._upload_file_robust(headers,api,dataset_id,resource_id_year,suffix_year)
                 if add_description:
                     self._update_description_resource(headers,api,dataset_id,resource_id_year,suffix_year) 
 
@@ -494,13 +499,13 @@ class GlobalProcess:
             file_path = os.path.join(Paths.RESULTS_GLOBAL, f"decp-{suffix}.json")
             logging.info(f"Uploading file {file_path}")
             resource_id = self._get_ressource_id(headers,api,dataset_id,suffix)
-            resource_id = self._upload_file(headers,api,dataset_id,resource_id,suffix)
+            resource_id = self._upload_file_robust(headers,api,dataset_id,resource_id,suffix)
              
         current_month = int(self.get_current_date().strftime('%m'))
         current_year = int(self.get_current_date().strftime('%Y'))
         if not current_month == month_previous_update:
             resource_id_year = self._get_ressource_id(headers,api,dataset_id,year_previous_update)
-            resource_id_year = self._upload_file(headers,api,dataset_id,resource_id_year,year_previous_update)
+            resource_id_year = self._upload_file_robust(headers,api,dataset_id,resource_id_year,year_previous_update)
             
             config["resource_month"] = current_month
             config["resource_year"] = current_year
@@ -926,8 +931,238 @@ class GlobalProcess:
                 resource_id = data['id']
         else:
             logging.error(f'Error {response.status_code} uploading file decp-{suffix}.json')
-        
+
         return resource_id
+
+
+    # ------------------------------------------------------------------
+    # Upload robuste (retry + upload par morceaux pour les gros fichiers)
+    # ------------------------------------------------------------------
+    UPLOAD_CHUNK_THRESHOLD = 100 * 1024 * 1024   # au-delà : upload par morceaux
+    UPLOAD_CHUNK_SIZE = 10 * 1024 * 1024         # taille d'un morceau
+    UPLOAD_MAX_RETRIES = 5
+    UPLOAD_TIMEOUT = (30, 600)                   # (connexion, lecture) en secondes
+    VERIFY_GET_MAX_ATTEMPTS = 6                  # relectures de la ressource si checksum absent
+    VERIFY_GET_DELAY = 10                        # secondes entre deux relectures
+
+    def _get_upload_file_path(self, suffix: str) -> str:
+        if suffix == "global":
+            return os.path.join(Paths.RESULTS_GLOBAL, "decp-global.json")
+        return f"{self.RESULTS_DATA_GOUV}/decp-{suffix}_data_gouv.json"
+
+    def _get_upload_url(self, api, dataset_id, resource_id) -> str:
+        if resource_id is None:
+            return f"{api}/datasets/{dataset_id}/upload/"
+        return f"{api}/datasets/{dataset_id}/resources/{resource_id}/upload/"
+
+    def _post_with_retry(self, url, headers, data=None, files_factory=None, label=""):
+        """
+        POST avec relance (backoff exponentiel) sur les erreurs réseau/SSL et les erreurs 5xx/429.
+        files_factory : fonction qui reconstruit le paramètre `files` à chaque tentative
+        (un flux déjà lu ne peut pas être renvoyé).
+        Retourne la réponse, ou lève la dernière exception après UPLOAD_MAX_RETRIES tentatives.
+        """
+        last_exc = None
+        for attempt in range(1, self.UPLOAD_MAX_RETRIES + 1):
+            try:
+                files = files_factory() if files_factory else None
+                response = requests.post(url, headers=headers, data=data, files=files,
+                                         timeout=self.UPLOAD_TIMEOUT)
+                if response.status_code in (429, 500, 502, 503, 504):
+                    logging.warning(f"{label} : HTTP {response.status_code} (Attempt {attempt}/{self.UPLOAD_MAX_RETRIES})")
+                    last_exc = requests.exceptions.HTTPError(f"HTTP {response.status_code}", response=response)
+                else:
+                    return response
+            except (requests.exceptions.SSLError,
+                    requests.exceptions.ConnectionError,
+                    requests.exceptions.Timeout) as e:
+                logging.warning(f"{label} : {type(e).__name__} (attempt {attempt}/{self.UPLOAD_MAX_RETRIES}) : {e}")
+                last_exc = e
+            if attempt < self.UPLOAD_MAX_RETRIES:
+                time.sleep(min(2 ** attempt, 60))
+        raise last_exc
+
+    def _handle_upload_response(self, response, suffix: str, resource_id, file_path: str = None,
+                                headers=None, api=None, dataset_id=None):
+        if response.status_code in (200, 201):
+            data = response.json()
+            if response.status_code == 200:
+                logging.info(f"Uploadof decp-{suffix} réussi")
+            else:
+                logging.info(f"decp-{suffix}.json created")
+            if file_path is not None:
+                if not self._has_verification_metadata(data) and api and dataset_id:
+                    logging.info(f"'filesize'/'checksum' absent de la réponse d'upload pour decp-{suffix}.json : "
+                                 f"relecture de la ressource via GET")
+                    data = self._fetch_resource_metadata(headers, api, dataset_id, data['id'], fallback=data)
+                self._verify_uploaded_resource(data, file_path)
+            return data['id']
+        logging.error(f"Error {response.status_code} uploading file decp-{suffix}.json : {response.text[:1000]}")
+        return resource_id
+
+    @staticmethod
+    def _has_verification_metadata(resource: dict) -> bool:
+        checksum = resource.get("checksum") or {}
+        return resource.get("filesize") is not None and bool(checksum.get("type")) and bool(checksum.get("value"))
+
+    def _fetch_resource_metadata(self, headers, api, dataset_id, resource_id: str, fallback: dict) -> dict:
+        """
+        Relit la ressource via GET jusqu'à obtenir 'filesize' et 'checksum'
+        (data.gouv.fr peut les calculer de façon asynchrone après l'upload).
+        Retourne la dernière version lue, ou `fallback` si aucune lecture n'a abouti.
+        """
+        url = f"{api}/datasets/{dataset_id}/resources/{resource_id}/"
+        resource = fallback
+        for attempt in range(1, self.VERIFY_GET_MAX_ATTEMPTS + 1):
+            time.sleep(self.VERIFY_GET_DELAY)
+            try:
+                response = requests.get(url, headers=headers, timeout=self.UPLOAD_TIMEOUT)
+            except (requests.exceptions.SSLError,
+                    requests.exceptions.ConnectionError,
+                    requests.exceptions.Timeout) as e:
+                logging.warning(f"GET ressource {resource_id} : {type(e).__name__} "
+                                f"(tentative {attempt}/{self.VERIFY_GET_MAX_ATTEMPTS}) : {e}")
+                continue
+            if response.status_code != 200:
+                logging.warning(f"GET ressource {resource_id} : HTTP {response.status_code} "
+                                f"(tentative {attempt}/{self.VERIFY_GET_MAX_ATTEMPTS})")
+                continue
+            resource = response.json()
+            if self._has_verification_metadata(resource):
+                logging.info(f"Métadonnées de vérification obtenues via GET (tentative {attempt})")
+                return resource
+            logging.info(f"GET ressource {resource_id} : 'filesize'/'checksum' pas encore disponibles "
+                         f"(tentative {attempt}/{self.VERIFY_GET_MAX_ATTEMPTS})")
+        logging.warning(f"'filesize'/'checksum' toujours absents après {self.VERIFY_GET_MAX_ATTEMPTS} GET "
+                        f"pour la ressource {resource_id}")
+        return resource
+
+    @staticmethod
+    def _compute_file_hash(file_path: str, algo: str = "sha1", block_size: int = 8 * 1024 * 1024) -> str:
+        """Calcule le hash d'un fichier par blocs (pas de chargement complet en mémoire)."""
+        h = hashlib.new(algo)
+        with open(file_path, "rb") as f:
+            for block in iter(lambda: f.read(block_size), b""):
+                h.update(block)
+        return h.hexdigest()
+
+    def _verify_uploaded_resource(self, resource: dict, file_path: str) -> None:
+        """
+        Compare la taille et le checksum renvoyés par data.gouv.fr avec ceux du fichier local.
+        Lève UploadVerificationError en cas d'écart.
+        Si l'API ne renvoie pas l'information, un warning est loggé et le contrôle est ignoré.
+        """
+        filename = os.path.basename(file_path)
+        local_size = os.path.getsize(file_path)
+
+        # --- Taille ---
+        remote_size = resource.get("filesize")
+        if remote_size is None:
+            logging.warning(f"Vérification taille ignorée pour {filename} : 'filesize' absent de la réponse")
+        elif int(remote_size) != local_size:
+            raise UploadVerificationError(
+                f"Taille différente pour {filename} : local={local_size} octets, data.gouv.fr={remote_size} octets")
+        else:
+            logging.info(f"Size validated for {filename} : {local_size} octets")
+
+        # --- Checksum ---
+        checksum = resource.get("checksum") or {}
+        algo = (checksum.get("type") or "").lower()
+        remote_hash = (checksum.get("value") or "").lower()
+        if not algo or not remote_hash:
+            logging.warning(f"Checksum bypassed for {filename} : 'checksum' not found in response")
+            return
+        if algo not in hashlib.algorithms_available:
+            logging.warning(f"Checksum bypassed for {filename} : algorithm '{algo}' not allowed")
+            return
+        local_hash = self._compute_file_hash(file_path, algo)
+        if local_hash != remote_hash:
+            raise UploadVerificationError(
+                f"Checksum {algo} don't match for {filename} : local={local_hash}, data.gouv.fr={remote_hash}")
+        logging.info(f"Checksum {algo} validated for {filename} : {local_hash}")
+
+    def _upload_file_single(self, headers, api, dataset_id, resource_id: str, suffix: str) -> str:
+        """Upload en une seule requête, avec relances."""
+        url = self._get_upload_url(api, dataset_id, resource_id)
+        file_path = self._get_upload_file_path(suffix)
+        filename = f"decp-{suffix}.json"
+        handles = []
+
+        def files_factory():
+            fh = open(file_path, "rb")
+            handles.append(fh)
+            return {"file": (filename, fh)}
+
+        try:
+            response = self._post_with_retry(url, headers, files_factory=files_factory,
+                                             label=f"Upload {filename}")
+        finally:
+            for fh in handles:
+                fh.close()
+        return self._handle_upload_response(response, suffix, resource_id, file_path,
+                                           headers, api, dataset_id)
+
+    def _upload_file_chunked(self, headers, api, dataset_id, resource_id: str, suffix: str) -> str:
+        """
+        Upload par morceaux selon le protocole udata (data.gouv.fr) :
+        - un POST par morceau avec uuid, filename, partindex, partbyteoffset,
+          totalparts, chunksize, totalfilesize + le morceau dans `file`
+        - un POST final sans fichier (mêmes champs) qui assemble les morceaux
+          et crée / remplace la ressource.
+        """
+        import uuid as uuid_lib
+        url = self._get_upload_url(api, dataset_id, resource_id)
+        file_path = self._get_upload_file_path(suffix)
+        filename = f"decp-{suffix}.json"
+        total_size = os.path.getsize(file_path)
+        chunk_size = self.UPLOAD_CHUNK_SIZE
+        total_parts = math.ceil(total_size / chunk_size)
+        upload_uuid = str(uuid_lib.uuid4())
+
+        logging.info(f"Upload chunk of {filename} : {total_size} bytes, {total_parts} chunks of {chunk_size} bytes")
+
+        common = {
+            "uuid": upload_uuid,
+            "filename": filename,
+            "totalparts": total_parts,
+            "chunksize": chunk_size,
+            "totalfilesize": total_size,
+        }
+
+        with open(file_path, "rb") as f:
+            for part_index in range(total_parts):
+                offset = part_index * chunk_size
+                f.seek(offset)
+                chunk = f.read(chunk_size)
+                # udata vérifie que `chunksize` == taille réelle du morceau reçu
+                # (le dernier morceau est généralement plus petit)
+                data = dict(common, partindex=part_index, partbyteoffset=offset, chunksize=len(chunk))
+                response = self._post_with_retry(
+                    url, headers, data=data,
+                    files_factory=lambda c=chunk: {"file": (filename, c, "application/octet-stream")},
+                    label=f"Chunk {part_index + 1}/{total_parts} of {filename}")
+                if response.status_code not in (200, 201):
+                    logging.error(f"chunk {part_index + 1}/{total_parts} fail for {filename} : "
+                                  f"HTTP {response.status_code} {response.text[:1000]}")
+                    return resource_id
+                if (part_index + 1) % 10 == 0 or part_index + 1 == total_parts:
+                    logging.info(f"{filename} : {part_index + 1}/{total_parts} chunk(s) sended")
+
+        # Requête finale : assemblage des morceaux
+        response = self._post_with_retry(url, headers, data=common,
+                                         label=f"Chunk join of {filename}")
+        return self._handle_upload_response(response, suffix, resource_id, file_path,
+                                           headers, api, dataset_id)
+
+    def _upload_file_robust(self, headers, api, dataset_id, resource_id: str, suffix: str) -> str:
+        """Choisit l'upload simple ou par morceaux selon la taille du fichier."""
+        file_path = self._get_upload_file_path(suffix)
+        if not os.path.exists(file_path):
+            logging.error(f"File not found for : {file_path}")
+            return resource_id
+        if os.path.getsize(file_path) > self.UPLOAD_CHUNK_THRESHOLD:
+            return self._upload_file_chunked(headers, api, dataset_id, resource_id, suffix)
+        return self._upload_file_single(headers, api, dataset_id, resource_id, suffix)
 
 
     def _restore_attributes_by_prefix(self,marche,prefix):
