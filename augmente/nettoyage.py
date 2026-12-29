@@ -135,6 +135,41 @@ def modifier_source(valeur):
     return valeur  # Renvoie la valeur d'origine si aucune correspondance n'est trouvée
 
 
+def dataeco_csv_paths(data_format: str, ref_date: str) -> dict:
+    """Chemins des 4 fichiers CSV data.eco d'un mois (marchés / concessions, valides / exclus)."""
+    return {
+        'marches-valides': os.path.join(Paths.RESULTS_DATA_ECO, f'marches-valides/marche-{data_format}-{ref_date}.csv'),
+        'concessions-valides': os.path.join(Paths.RESULTS_DATA_ECO, f'concessions-valides/concession-{data_format}-{ref_date}.csv'),
+        'marches-invalides': os.path.join(Paths.RESULTS_DATA_ECO, f'marches-invalides/marche-exclu-{data_format}-{ref_date}.csv'),
+        'concessions-invalides': os.path.join(Paths.RESULTS_DATA_ECO, f'concessions-invalides/concession-exclu-{data_format}-{ref_date}.csv'),
+    }
+
+def dataeco_csv_columns(kind: str, data_format: str) -> list:
+    """Colonnes (et ordre) du fichier CSV data.eco 'kind' : une des clés de dataeco_csv_paths."""
+    if kind == 'marches-valides':
+        cols = get_columns('marche_'+data_format, False)
+    elif kind == 'concessions-valides':
+        cols = get_columns('concession_'+data_format, False)
+    elif kind == 'marches-invalides':
+        cols = ["Erreurs"] + conf_glob[f"df_marche_{data_format}"]
+    else:
+        cols = ["Erreurs"] + conf_glob[f"df_concession_{data_format}"]
+    return [c for c in cols if c not in ("db_id", "_type")]
+
+def write_dataeco_csv(df: pd.DataFrame, path: str, cols: list) -> None:
+    """Écrit un fichier CSV data.eco (séparateur ;, valeurs non numériques entre guillemets)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    df.to_csv(path, index=False, header=True, columns=cols, sep=';', quotechar='"', quoting=csv.QUOTE_NONNUMERIC)
+
+def write_empty_dataeco_csv(kind: str, path: str, data_format: str) -> None:
+    """
+    Écrit le CSV d'un mois sans données avec son seul en-tête : sinon le fichier d'un traitement
+    précédent resterait en place et serait publié (et le fichier déjà publié ne serait pas remplacé).
+    """
+    cols = dataeco_csv_columns(kind, data_format)
+    write_dataeco_csv(pd.DataFrame(columns=cols), path, cols)
+    logging.info(f"Aucune donnée pour {os.path.basename(path)} : fichier écrit avec l'en-tête seul")
+
 @compute_execution_time
 def manage_data_quality(df: pd.DataFrame,ref_date: str, data_format: str):
     """
@@ -230,8 +265,12 @@ def manage_data_quality(df: pd.DataFrame,ref_date: str, data_format: str):
         df_marche = df.loc[df['_type'].str.contains('March', case=False, na=False)]
         df_concession = df.loc[~df['_type'].str.contains('March', case=False, na=False)]
 
+    csv_paths = dataeco_csv_paths(data_format, ref_date)
+
     if df_marche.empty and df_concession.empty:
         logging.info("Aucune données à traiter")
+        for kind, path in csv_paths.items():
+            write_empty_dataeco_csv(kind, path, data_format)
         return
     
     delete_columns(df_concession,"concession_"+data_format)
@@ -328,51 +367,29 @@ def manage_data_quality(df: pd.DataFrame,ref_date: str, data_format: str):
         # Mise à jour en base des données retenues 
         update_database_concessions_augmente(df_concession,True)
 
-    for sub_dir in ('marches-valides', 'concessions-valides', 'marches-invalides', 'concessions-invalides'):
-        os.makedirs(os.path.join(Paths.RESULTS_DATA_ECO, sub_dir), exist_ok=True)
     if not df_marche.empty:
         format_data_to_dataeco(df_marche, True)
-        cols = get_columns('marche_'+data_format,False)
-        #cols.remove("Erreurs")
-        if "db_id" in cols:
-            cols.remove("db_id")
-        if "_type" in cols:
-            cols.remove("_type")
-        #cols.remove("_type")
-        # save data to csv files
-        df_marche.to_csv(os.path.join(Paths.RESULTS_DATA_ECO, f'marches-valides/marche-{data_format}-{ref_date}.csv'), index=False, header=True, columns=cols, sep=';', quotechar='"', quoting=csv.QUOTE_NONNUMERIC)
+        write_dataeco_csv(df_marche, csv_paths['marches-valides'], dataeco_csv_columns('marches-valides', data_format))
+    else:
+        write_empty_dataeco_csv('marches-valides', csv_paths['marches-valides'], data_format)
 
     if not df_concession.empty:
         format_data_to_dataeco(df_concession, False)
-        cols = get_columns('concession_'+data_format,False)
-        #cols.remove("Erreurs")
-        cols.remove("db_id")
-        cols.remove("_type")
-        #cols.remove("_type")
-        # save data to csv files
-        df_concession.to_csv(os.path.join(Paths.RESULTS_DATA_ECO, f'concessions-valides/concession-{data_format}-{ref_date}.csv'), index=False, header=True, columns=cols, sep=';', quotechar='"', quoting=csv.QUOTE_NONNUMERIC)
-    
+        write_dataeco_csv(df_concession, csv_paths['concessions-valides'], dataeco_csv_columns('concessions-valides', data_format))
+    else:
+        write_empty_dataeco_csv('concessions-valides', csv_paths['concessions-valides'], data_format)
+
     if not df_marche_badlines.empty:
         format_data_to_dataeco(df_marche_badlines, True)
-        cols = ["Erreurs"] + conf_glob[f"df_marche_{data_format}"]
-        if "db_id" in cols:
-            cols.remove("db_id")
-        if "_type" in cols:
-            cols.remove("_type")
-        # save data to csv files
-        df_marche_badlines.to_csv(os.path.join(Paths.RESULTS_DATA_ECO, f'marches-invalides/marche-exclu-{data_format}-{ref_date}.csv'), index=False,  header=True, columns=cols, sep=';', quotechar='"', quoting=csv.QUOTE_NONNUMERIC)
-    
+        write_dataeco_csv(df_marche_badlines, csv_paths['marches-invalides'], dataeco_csv_columns('marches-invalides', data_format))
+    else:
+        write_empty_dataeco_csv('marches-invalides', csv_paths['marches-invalides'], data_format)
+
     if not df_concession_badlines.empty:
         format_data_to_dataeco(df_concession_badlines, False)
-        cols = ["Erreurs"] + conf_glob[f"df_concession_{data_format}"]
-        if "db_id" in cols:
-            cols.remove("db_id")
-        if "_type" in cols:
-            cols.remove("_type")
-        #df_concession_badlines.drop(columns=['db_id','_type'],inplace=True)
-
-        # save data to csv files
-        df_concession_badlines.to_csv(os.path.join(Paths.RESULTS_DATA_ECO, f'concessions-invalides/concession-exclu-{data_format}-{ref_date}.csv'), index=False,  header=True, columns=cols, sep=';', quotechar='"', quoting=csv.QUOTE_NONNUMERIC)
+        write_dataeco_csv(df_concession_badlines, csv_paths['concessions-invalides'], dataeco_csv_columns('concessions-invalides', data_format))
+    else:
+        write_empty_dataeco_csv('concessions-invalides', csv_paths['concessions-invalides'], data_format)
 
 
 def update_database_marches_augmente(df:pd.DataFrame,est_retenu:bool):
@@ -1579,7 +1596,6 @@ def check_siret_ext_index(df: pd.DataFrame, dfb: pd.DataFrame, col: str, type:st
         
         if type=='SIRET': # and (col_id=='titulaire_id_1' or col_id=='concessionnaire_id_1'):
             mask_bad_col = (df[col_type]==type) & (~df[col_id].apply(check_insee_field))
-            df = df_add_error(df,mask_bad_col,f"Numéro {type} erroné pour le champ {col} N°{index}")
 
         df = df_add_error(df,mask_bad_col,f"Numéro {type} erroné pour le champ {col} N°{index}")
 
@@ -1859,6 +1875,9 @@ def check_insee_field(number):
             return False
         if len(number) != 14:
             #raise InvalidLength()
+            return False
+        if number == "00000000000000":
+            # Valeur de remplissage publiée par certaines sources : sa clé de Luhn est valide (somme nulle)
             return False
         try:
             luhn.validate(number)

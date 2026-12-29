@@ -290,7 +290,9 @@ CREATE TABLE decp.concession_doublon (
 	data_augmente jsonb NULL,
 	est_retenu bool NULL,
 	date_creation timestamp,
-	CONSTRAINT concession_doublon_pkey PRIMARY KEY (concession_doublon_id)
+	data_in_hash char(32) GENERATED ALWAYS AS (md5(data_in::text)) STORED,
+	CONSTRAINT concession_doublon_pkey PRIMARY KEY (concession_doublon_id),
+	CONSTRAINT concession_doublon_data_in_hash_key UNIQUE (data_in_hash)
 );
 
 -- decp.marche_doublon definition
@@ -318,7 +320,9 @@ CREATE TABLE decp.marche_doublon (
 	data_augmente jsonb NULL,
 	est_retenu bool NULL,
 	date_creation timestamp,
+	data_in_hash char(32) GENERATED ALWAYS AS (md5(data_in::text)) STORED,
 	CONSTRAINT marche_doublon_pkey PRIMARY KEY (marche_doublon_id),
+	CONSTRAINT marche_doublon_data_in_hash_key UNIQUE (data_in_hash),
 	CONSTRAINT marche_file_id_fkey FOREIGN KEY (file_id) REFERENCES decp.file(file_id) ON DELETE CASCADE,
 	CONSTRAINT marche_source_id_fkey FOREIGN KEY (source_id) REFERENCES decp."source"(source_id) ON DELETE CASCADE
 );

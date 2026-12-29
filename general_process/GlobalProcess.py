@@ -47,7 +47,10 @@ class GlobalProcess:
 
     #Critères de dédoublonnage
     feature_doublons_marche = ["id", "acheteur", "tmp__titulaire", "dateNotification", "montant"] 
-    feature_doublons_concession = [ "id", "autoriteConcedante", "tmp__concessionnaire", "dateDebutExecution", "valeurGlobale"]
+    # tmp__concessionaire (un seul "n") : nom de la colonne alimentée par SourceProcess et présente dans les fichiers existants
+    feature_doublons_concession = [ "id", "autoriteConcedante", "tmp__concessionaire", "dateDebutExecution", "valeurGlobale"]
+    # Colonnes de la clé comparées en valeur numérique (et non sur leur forme texte : 93620 == 93620.0), comme en base
+    feature_doublons_numeriques = ["montant", "valeurGlobale"]
     feature_doublons_marche_order = ["id", "acheteur", "titulaires", "dateNotification", "montant",'tmp__max_date'] 
     feature_doublons_concession_order = [ "id", "autoriteConcedante", "concessionnaires", "dateDebutExecution", "valeurGlobale",'tmp__max_date']
 
@@ -216,15 +219,14 @@ class GlobalProcess:
         )
         
         mask = df['_type'].eq('Marché')
-        to_drop = df.loc[mask, self.feature_doublons_marche].astype(str).duplicated(keep='last')
-        nb_duplicated_marches = df.loc[mask, self.feature_doublons_marche].astype(str).duplicated(keep='last').sum()
+        to_drop = self._cles_dedoublonnage(df.loc[mask], self.feature_doublons_marche, 'marchés').duplicated(keep='last')
+        nb_duplicated_marches = to_drop.sum()
         df.drop(index=to_drop[to_drop].index, inplace=True)
         df.reset_index(drop=True, inplace=True)
 
         mask = df['_type'].ne('Marché')
-        columns_compare = [c for c in self.feature_doublons_concession if c in df.columns] #
-        to_drop = df.loc[mask, columns_compare].astype(str).duplicated(keep='last')
-        nb_duplicated_concessions = df.loc[mask, columns_compare].astype(str).duplicated(keep='last').sum()
+        to_drop = self._cles_dedoublonnage(df.loc[mask], self.feature_doublons_concession, 'concessions').duplicated(keep='last')
+        nb_duplicated_concessions = to_drop.sum()
         df.drop(index=to_drop[to_drop].index, inplace=True)
         df.reset_index(drop=True, inplace=True)
 
@@ -232,8 +234,26 @@ class GlobalProcess:
         nb_concessions = df['_type'].ne('Marché').sum() if '_type' in df.columns else len(df)
         logging.info(f"{nb_duplicated_marches} marchés et {nb_duplicated_concessions} concessions en doublon ont été supprimés")
         logging.info(f"{nb_marches} marchés et {nb_concessions} concession après dédoublonnage: (total {len(df)})")
-            
+
         return df
+
+    def _cles_dedoublonnage(self, df_part: pd.DataFrame, colonnes: list, libelle: str) -> pd.DataFrame:
+        """
+        Construit les clés de comparaison du dédoublonnage (forme texte), en comparant les colonnes
+        numériques en valeur pour ne pas dépendre du type (int / float / str) de chaque ligne.
+        Une colonne de la clé absente est signalée au lieu d'être ignorée silencieusement.
+        """
+        absentes = [c for c in colonnes if c not in df_part.columns]
+        if absentes and len(df_part) > 0:
+            logging.error(f"Dédoublonnage des {libelle} : colonne(s) de la clé absente(s) {absentes}, "
+                          f"le dédoublonnage est fait sans elles")
+        cles = df_part[[c for c in colonnes if c in df_part.columns]].copy()
+        for c in self.feature_doublons_numeriques:
+            if c in cles.columns:
+                valeurs = pd.to_numeric(cles[c], errors='coerce')
+                # Les valeurs non numériques (ex : "NC") sont conservées telles quelles
+                cles[c] = valeurs.astype(object).where(valeurs.notna(), cles[c])
+        return cles.astype(str)
 
 
     def extract_publication_dates(self, modifications_node) -> list:
@@ -348,10 +368,9 @@ class GlobalProcess:
                 # On applique la règle d'arrondi sur les montant pour lds marchés
                 if "montant" in df_global.columns:
                     df_global.loc[df_global['_type'] == 'Marché', 'montant'] = df_global.loc[df_global['_type'] == 'Marché', 'montant'].apply(lambda x: int(x) if pd.notna(x) else np.nan)
-                
-                # On ue la règle d'arrondi sur les valeurGlobale pour les concessions
-                if "valeurGlobale" in df_global.columns :
-                    df_global.loc[df_global['_type'] == 'Concession', 'valeurGlobale'] = df_global.loc[df_global['_type'] == 'Concession', 'valeurGlobale'].apply(lambda x: int(x) if pd.notna(x) else np.nan)
+
+                # Pas d'arrondi de valeurGlobale : il n'était appliqué qu'aux lignes du fichier (pas aux nouvelles),
+                # ce qui empêchait le dédoublonnage (93620 vs 93620.73), et la base compare la valeur exacte.
 
                 self._nan_correction_dico(df_global)
                 
@@ -537,16 +556,19 @@ class GlobalProcess:
             i=0
             pairs_marches=[]
             for marche in dico['marches']:
-                if not marche['db_id']==0:
-                    if marche["_type"]=='Marché':
-                        pairs_marches.append([int(marche['db_id']),marche])
-                        i+=1
-                        if i % 10000 == 0:
-                            logging.info("Updating 10000 records")
-                            db.bulk_update_marche(pairs_marches)
-                            pairs_marches = []
-                    else:
-                        db.update_concession(marche['db_id'],marche)
+                db_id = marche.get('db_id')
+                # db_id absent (échec de l'insertion en base) ou 0 (doublon selon la base) : rien à mettre à jour
+                if db_id is None or db_id == '' or int(db_id) == 0:
+                    continue
+                if marche["_type"]=='Marché':
+                    pairs_marches.append([int(db_id),marche])
+                    i+=1
+                    if i % 10000 == 0:
+                        logging.info("Updating 10000 records")
+                        db.bulk_update_marche(pairs_marches)
+                        pairs_marches = []
+                else:
+                    db.update_concession(int(db_id),marche)
             if not pairs_marches == []:
                 db.bulk_update_marche(pairs_marches)
         logging.info("Data updated in database")
